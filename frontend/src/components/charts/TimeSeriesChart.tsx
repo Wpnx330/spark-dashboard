@@ -36,6 +36,8 @@ export interface ChartSeries {
    * each line gets its own y-scale and small variations stay visible.
    */
   axis?: 'left' | 'right'
+  /** Render the line dashed (e.g. a derived rate beside its cumulative source). */
+  dash?: boolean
 }
 
 /** Exactly 3 ticks — start, mid, end (Chris's preference: dense time axes
@@ -245,7 +247,7 @@ export const TimeSeriesChart = React.memo(function TimeSeriesChart({
   // Build chart config and data depending on mode
   let chartData: MergedRow[]
   let chartConfig: Record<string, { label: string; color: string }>
-  let lineKeys: Array<{ key: string; color: string; axis: 'left' | 'right' }>
+  let lineKeys: Array<{ key: string; color: string; axis: 'left' | 'right'; dash: boolean }>
 
   if (isMulti) {
     chartData = mergeSeries(series, maxPoints, pad)
@@ -254,14 +256,14 @@ export const TimeSeriesChart = React.memo(function TimeSeriesChart({
     for (let i = 0; i < series.length; i++) {
       const key = `s${i}`
       chartConfig[key] = { label: series[i].label, color: series[i].color }
-      lineKeys.push({ key, color: series[i].color, axis: series[i].axis ?? 'left' })
+      lineKeys.push({ key, color: series[i].color, axis: series[i].axis ?? 'left', dash: series[i].dash ?? false })
     }
   } else {
     const lineColor = color ?? NVIDIA_THEME.chartLine
     const paddedData = padData(data ?? [], maxPoints, pad)
     chartData = paddedData.map((d) => ({ timestamp: d.timestamp, value: d.value }))
     chartConfig = { value: { label: seriesLabel ?? unit ?? '', color: lineColor } }
-    lineKeys = [{ key: 'value', color: lineColor, axis: 'left' }]
+    lineKeys = [{ key: 'value', color: lineColor, axis: 'left', dash: false }]
   }
   const hasRightAxis = lineKeys.some((l) => l.axis === 'right')
   // Tight y-axis width so the plot area sits close to the card's left
@@ -287,7 +289,18 @@ export const TimeSeriesChart = React.memo(function TimeSeriesChart({
                 <div key={i} className="flex items-center gap-1.5">
                   <span
                     className="inline-block w-2.5 h-[2px] rounded-full"
-                    style={{ backgroundColor: s.color }}
+                    style={
+                      s.dash
+                        ? {
+                            // Dashed swatch: hollow dash on transparent bg.
+                            width: '12px',
+                            height: 0,
+                            borderRadius: 0,
+                            borderTop: `2px dashed ${s.color}`,
+                            backgroundColor: 'transparent',
+                          }
+                        : undefined
+                    }
                   />
                   <span className="text-[11px] text-zinc-500">{s.label}</span>
                 </div>
@@ -374,7 +387,7 @@ export const TimeSeriesChart = React.memo(function TimeSeriesChart({
               }}
             />
           ))}
-          {lineKeys.map(({ key, color: c, axis }) => (
+          {lineKeys.map(({ key, color: c, axis, dash: dashed }) => (
             <Line
               key={key}
               yAxisId={axis}
@@ -382,6 +395,7 @@ export const TimeSeriesChart = React.memo(function TimeSeriesChart({
               dataKey={key}
               stroke={c}
               strokeWidth={1.5}
+              strokeDasharray={dashed ? '4 4' : undefined}
               dot={false}
               isAnimationActive={false}
               // Break the line at null gap markers (history-mode data holes)

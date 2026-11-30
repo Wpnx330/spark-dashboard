@@ -799,16 +799,23 @@ impl HistoryDb {
                     let bucket_ts: i64 = r.get(0)?;
                     let min_ts: i64 = r.get(1)?;
                     let val: Option<f64> = r.get(2)?;
-                    Ok((bucket_ts, min_ts, val.unwrap_or(0.0)))
+                    Ok((bucket_ts, min_ts, val))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             // Raw points go in first: when both sources produce the same
             // timestamp after the sort below, the raw 1s value wins.
+            // A NULL aggregate means the bucket carries no observation
+            // (every underlying sample was NULL, e.g. an unresponsive
+            // poll); keep it for the coverage check below but drop it
+            // from the output so it surfaces as a GAP, not as a fake
+            // idle 0.0 that masks a lost delta.
             let mut points: Vec<TimeSeriesPoint> = raw_points
                 .iter()
-                .map(|(bucket_ts, _, value)| TimeSeriesPoint {
-                    timestamp_ms: *bucket_ts,
-                    value: *value,
+                .filter_map(|(bucket_ts, _, value)| {
+                    value.map(|v| TimeSeriesPoint {
+                        timestamp_ms: *bucket_ts,
+                        value: v,
+                    })
                 })
                 .collect();
 
@@ -842,7 +849,7 @@ impl HistoryDb {
                         // the right half.
                         let ts = bucket_ts.max(since_ms);
                         let val: Option<f64> = r.get(1)?;
-                        Ok((bucket_ts, ts, val.unwrap_or(0.0)))
+                        Ok((bucket_ts, ts, val))
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 // Skip the full-hour average when raw 1s rows already reach
@@ -867,10 +874,12 @@ impl HistoryDb {
                     .any(|(_, min_ts, _)| *min_ts < since_ms + bucket_ms);
                 for (_bucket_ts, ts, value) in agg_points {
                     if !covered {
-                        points.push(TimeSeriesPoint {
-                            timestamp_ms: ts,
-                            value,
-                        });
+                        if let Some(value) = value {
+                            points.push(TimeSeriesPoint {
+                                timestamp_ms: ts,
+                                value,
+                            });
+                        }
                     }
                 }
             }
@@ -911,12 +920,18 @@ impl HistoryDb {
                 .query_map(params![engine_key, since_ms, until_ms], |r| {
                     let ts: i64 = r.get(0)?;
                     let val: Option<f64> = r.get(1)?;
-                    Ok(TimeSeriesPoint {
-                        timestamp_ms: ts,
-                        value: val.unwrap_or(0.0),
-                    })
+                    Ok((ts, val))
                 })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
+                .collect::<rusqlite::Result<Vec<_>>>()?
+                .into_iter()
+                // NULL buckets are gaps (no observation), not zeros.
+                .filter_map(|(ts, val)| {
+                    val.map(|v| TimeSeriesPoint {
+                        timestamp_ms: ts,
+                        value: v,
+                    })
+                })
+                .collect();
 
             // Part 2: for 1h table, also query raw 1s data for the current
             // incomplete hour (data that hasn't been rolled up yet). This
@@ -946,12 +961,18 @@ impl HistoryDb {
                         .query_map(params![engine_key, current_hour_start, until_ms], |r| {
                             let ts: i64 = r.get(0)?;
                             let val: Option<f64> = r.get(1)?;
-                            Ok(TimeSeriesPoint {
-                                timestamp_ms: ts,
-                                value: val.unwrap_or(0.0),
-                            })
+                            Ok((ts, val))
                         })?
-                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                        .collect::<rusqlite::Result<Vec<_>>>()?
+                        .into_iter()
+                        // NULL buckets are gaps, not zeros.
+                        .filter_map(|(ts, val)| {
+                            val.map(|v| TimeSeriesPoint {
+                                timestamp_ms: ts,
+                                value: v,
+                            })
+                        })
+                        .collect();
                     points.extend(raw_points);
                     points.sort_by_key(|p| p.timestamp_ms);
                 }
@@ -2781,6 +2802,116 @@ mod tests {
             .unwrap();
         assert_eq!(points.len(), 1);
         assert_eq!(points[0].value, 5.0);
+    }
+
+    /// A NULL delta row (engine present but unresponsive — the recorder
+    /// keeps the 1s cadence with a NULL payload) must surface as a GAP in
+    /// the timeseries, not as a 0.0 point. Masking NULL as zero hides a
+    /// lost delta as an idle second — the exact pattern that made the
+    /// 2026-11-30 burst-loss incident hard to diagnose.
+    #[tokio::test]
+    async fn test_timeseries_null_delta_row_is_a_gap_not_a_zero() {
+        let db = test_db();
+        let key = "gap-engine";
+        let base = 1_700_000_000_000i64;
+
+        // Real observation: 2 requests completed.
+        db.insert_1s(
+            key,
+            base,
+            Some(100),
+            Some(200),
+            Some(2),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        // Unresponsive poll: every engine-metric column NULL.
+        db.insert_1s(
+            key,
+            base + 1000,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        // Recording resumes: 3 more requests.
+        db.insert_1s(
+            key,
+            base + 2000,
+            Some(150),
+            Some(250),
+            Some(3),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let points = db
+            .query_timeseries(key, "total_requests", base, base + 2000)
+            .await
+            .unwrap();
+        assert_eq!(
+            points.len(),
+            2,
+            "NULL row must be skipped, not flattened to 0.0: {points:?}"
+        );
+        assert_eq!(points[0].value, 2.0);
+        assert_eq!(points[1].value, 3.0);
+        assert_eq!(points[1].timestamp_ms, base + 2000);
     }
 
     #[tokio::test]

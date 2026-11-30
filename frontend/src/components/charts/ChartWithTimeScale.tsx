@@ -582,7 +582,12 @@ export function ChartWithTimeScale({
   let chartData: DataPoint[] | undefined
 
   if (bufferSeries && effectiveConfigs.length > 0) {
-    // Multi-line mode
+    // Multi-line mode. Series keep their buffer-order position even when a
+    // sibling's history fetch comes back empty: live buffer mode maps
+    // bufferSeries 1:1, and consumers index the array positionally (the
+    // Requests chart's series[3] "Completions" must stay at index 3 whether
+    // or not the Active/Queued metrics returned rows). Only an absent
+    // config — the documented "no history support" case — hides a series.
     chartSeries = []
     for (let i = 0; i < bufferSeries.length; i++) {
       const cfg = effectiveConfigs[i]
@@ -606,12 +611,15 @@ export function ChartWithTimeScale({
         }
       }
 
-      if (!dataPoints || dataPoints.length === 0) continue
+      // Empty history → keep the series with an empty data array (placeholder
+      // preserves ordering); mergeSeries and the legend already tolerate it,
+      // exactly as they do for an empty live buffer.
       chartSeries.push({
-        data: dataPoints,
+        data: dataPoints ?? [],
         label: bufferSeries[i].label,
         color: bufferSeries[i].color,
         axis: bufferSeries[i].axis,
+        dash: bufferSeries[i].dash,
       })
     }
   } else if (bufferData && effectiveConfigs.length > 0) {
@@ -633,7 +641,10 @@ export function ChartWithTimeScale({
     }
   }
 
-  const allEmpty = !chartSeries?.length && !chartData?.length
+  // Placeholder series (kept for positional parity) carry no points — the
+  // fallback readouts below must still apply when NOTHING has data.
+  const hasSeriesData = chartSeries?.some((s) => s.data.length > 0) ?? false
+  const allEmpty = !hasSeriesData && !chartData?.length
 
   // Break the line across holes in the fetched history (engine unresponsive,
   // dashboard restart, pruned samples). Live buffer data is gap-free and

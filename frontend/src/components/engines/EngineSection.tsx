@@ -18,6 +18,7 @@ import {
   type LatencyMode,
 } from './LatencyModeControl'
 import { aggregateEngines, groupRunningByProvider } from '@/lib/engineAggregate'
+import { diffCumulative } from '@/lib/completions'
 import { engineDisplayName, formatGpuIndexes } from '@/lib/format'
 import { getProviderLogo } from '@/lib/providerLogo'
 import { useTabRotation } from '@/hooks/useTabRotation'
@@ -114,6 +115,8 @@ interface EngineChartData {
   activeRequests: ChartDataPoint[]
   queuedRequests: ChartDataPoint[]
   totalRequests: ChartDataPoint[]
+  /** Per-tick completions: the cumulative `totalRequests` counter differenced. */
+  completions: ChartDataPoint[]
   tar: ChartDataPoint[]
 }
 
@@ -488,6 +491,7 @@ export function EngineSection({
                   activeRequests: getChartData(`${engineKey}:activeRequests`),
                   queuedRequests: getChartData(`${engineKey}:queuedRequests`),
                   totalRequests: getChartData(`${engineKey}:totalRequests`),
+                  completions: diffCumulative(getChartData(`${engineKey}:totalRequests`)),
                   tar: getChartData(`${engineKey}:tar`),
                 }
               : undefined

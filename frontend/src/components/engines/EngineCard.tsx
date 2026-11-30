@@ -111,7 +111,17 @@ const THROUGHPUT_PREFILL_HISTORY: HistorySeriesConfig[] = ['prompt_tps', deriveA
 const THROUGHPUT_DECODE_HISTORY: HistorySeriesConfig[] = ['decode_tps', deriveAvg('decode_tps'), derivePerReq('decode_tps')]
 const LATENCY_HISTORY: HistorySeriesConfig[] = ['ttft_ms', 'queue_time_ms', 'itl_ms', 'tpot_ms']
 const E2E_HISTORY: HistorySeriesConfig[] = ['e2e_ms']
-const REQUESTS_HISTORY: HistorySeriesConfig[] = ['active_requests', 'queued_requests', 'total_requests']
+// History configs for each chart — stable references per chart type.
+// The history `total_requests` column stores per-second DELTAS (what the
+// recorder diffed), so it feeds both the "Total" series and the
+// "Completions" series (live = differenced cumulative counter, history =
+// the delta column directly).
+const REQUESTS_HISTORY: HistorySeriesConfig[] = [
+  'active_requests',
+  'queued_requests',
+  'total_requests',
+  'total_requests',
+]
 const CACHE_HISTORY: HistorySeriesConfig[] = ['kv_cache_pct', 'prefix_cache_hit', 'spec_decode_acceptance_rate']
 
 interface EngineCardProps {
@@ -151,6 +161,7 @@ interface EngineCardProps {
     activeRequests: ChartDataPoint[]
     queuedRequests: ChartDataPoint[]
     totalRequests: ChartDataPoint[]
+    completions: ChartDataPoint[]
     tar: ChartDataPoint[]
   }
   requests?: InferenceRequest[]
@@ -482,6 +493,11 @@ export function EngineCard({
                           { data: chartData.activeRequests, label: 'Active', color: '#76B900', axis: 'left' },
                           { data: chartData.queuedRequests, label: 'Queued', color: '#f59e0b', axis: 'left' },
                           { data: chartData.totalRequests, label: 'Total', color: '#3b82f6', axis: 'right' },
+                          // Completions: per-second requests finished. LIVE =
+                          // differenced cumulative counter (negatives clamped to
+                          // 0); HISTORY = the total_requests delta column, mapped
+                          // directly via REQUESTS_HISTORY.
+                          { data: chartData.completions, label: 'Completions', color: '#a78bfa', axis: 'right', dash: true },
                         ]}
                         engineEndpoint={engine.endpoint}
                         historyMetrics={REQUESTS_HISTORY}

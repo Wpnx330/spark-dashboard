@@ -1,5 +1,5 @@
 use super::histogram::{fraction_le, percentile};
-use super::prometheus::parse_prometheus_text;
+use super::prometheus::{parse_prometheus_text, ParsedMetrics};
 use super::warmup::WarmupTracker;
 use super::{
     EngineAdapter, EngineMetrics, EngineStatus, EngineType, HistogramBucket, LatencyPercentiles,
@@ -488,10 +488,7 @@ impl EngineAdapter for VllmAdapter {
         // absolute lifetime request count, not the post-baseline delta. Read
         // from `raw` so the value stays continuous across the warmup→active
         // transition rather than snapping back to zero.
-        let total_requests = raw
-            .counters
-            .get("vllm_time_to_first_token_seconds_count")
-            .map(|&c| c as u64);
+        let (total_prompt_tokens, total_generation_tokens, total_requests) = counter_fields(&raw);
 
         // Per-request avg TPS from time_per_output_token histogram: 1 / avg_TPOT
         // v1: vllm_request_time_per_output_token_seconds, v0.6: vllm_time_per_output_token_seconds
@@ -877,8 +874,8 @@ impl EngineAdapter for VllmAdapter {
             queue_time_ms: if blank { None } else { queue_time_ms },
             inter_token_latency_ms: if blank { None } else { inter_token_latency_ms },
             preemptions_total,
-            total_prompt_tokens: current_prompt.map(|v| v as u64),
-            total_generation_tokens: current_gen.map(|v| v as u64),
+            total_prompt_tokens,
+            total_generation_tokens,
             prefix_cache_queries_total,
             avg_batch_size: if blank { None } else { avg_batch_size },
             ttft_percentiles: if blank { None } else { ttft_percentiles },
@@ -913,6 +910,33 @@ impl EngineAdapter for VllmAdapter {
     }
 }
 
+/// Extract the three lifetime (absolute) counter readings that flow into
+/// `EngineMetrics` and from there into the history recorder's per-second
+/// delta computation: `(prompt_tokens, generation_tokens, requests)`.
+///
+/// All three are read from `raw` — NOT from the warmup-adjusted `parsed`.
+/// The adjusted counters reset to zero on the warmup→active transition
+/// (baseline == current), and the recorder diffs consecutive snapshots: a
+/// zero reading is lower than the previous value, so the transition poll's
+/// delta would land as NULL and every request/token completed between the
+/// last warming poll and the transition poll would be swallowed from the
+/// history sum. Raw lifetime counters are monotonic between restarts, so
+/// the recorded deltas telescope across warmup transitions. Throughput
+/// rates and percentiles keep using the adjusted `parsed` values — only
+/// the lifetime-counter pass-through fields are affected.
+fn counter_fields(raw: &ParsedMetrics) -> (Option<u64>, Option<u64>, Option<u64>) {
+    // Prometheus counters are non-negative by spec; clamp before the lossy
+    // f64->u64 cast so a malformed/negative sample can never wrap to a huge
+    // value (same boundary as `preemptions_total`).
+    let read = |counters: &std::collections::HashMap<String, f64>, key: &str| -> Option<u64> {
+        counters.get(key).map(|&c| c.max(0.0) as u64)
+    };
+    let prompt = read(&raw.counters, "vllm_prompt_tokens_total");
+    let gen = read(&raw.counters, "vllm_generation_tokens_total");
+    let reqs = read(&raw.counters, "vllm_time_to_first_token_seconds_count");
+    (prompt, gen, reqs)
+}
+
 /// Token acceptance rate (TAR) as a percentage: `accepted / draft * 100`.
 ///
 /// Returns `None` unless both counts are present, `draft > 0`, and `accepted`
@@ -940,6 +964,167 @@ fn spec_mean_acceptance_length(accepted: Option<f64>, drafts: Option<f64>) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Build a `ParsedMetrics` poll fixture from counter key/value pairs.
+    /// Gauges and histograms stay empty — the lifetime-counter path under
+    /// test only reads counters.
+    fn poll(counters: &[(&str, f64)]) -> ParsedMetrics {
+        ParsedMetrics {
+            gauges: std::collections::HashMap::new(),
+            counters: counters
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), *v))
+                .collect(),
+            histograms: std::collections::HashMap::new(),
+        }
+    }
+
+    /// Reproduction of the burst-swallow: an engine restarts, the warmup
+    /// tracker is Warming with cursor ~6, and a burst of 173 requests
+    /// crosses the `skip_requests` threshold in a single poll. On that
+    /// transition poll the tracker's `adjusted` counters are all zero
+    /// (baseline == current), so any lifetime field read from `adjusted`
+    /// snaps to 0. The history recorder diffs these fields between
+    /// consecutive snapshots: a 0 reading is LOWER than the previous value,
+    /// the delta lands as NULL, and the burst is swallowed from the history
+    /// sum — over the observed incident window the recorded deltas summed
+    /// to the pre-burst trickle while the counter moved +173.
+    ///
+    /// Contract: all three lifetime counters must read from the RAW poll so
+    /// the recorder's delta series telescopes across the transition
+    /// (SUM(delta rows) == counter(end) − counter(start) over any window
+    /// without a counter reset).
+    #[test]
+    fn burst_crossing_the_warmup_threshold_is_not_swallowed() {
+        // Poll 1: attach shortly after the engine restart — lifetime
+        // counters at 6 requests, 600 prompt tokens, 60 generated tokens.
+        let poll1 = poll(&[
+            ("vllm_time_to_first_token_seconds_count", 6.0),
+            ("vllm_prompt_tokens_total", 600.0),
+            ("vllm_generation_tokens_total", 60.0),
+        ]);
+        let mut tracker = WarmupTracker::new(1);
+        let out1 = tracker.observe(&poll1);
+        assert!(out1.warming_up, "cursor captured, still warming");
+
+        // Poll 2: the burst completes between the two polls — the counter
+        // jumps 6 → 179 (173 requests × ~120k prompt / ~30 gen tokens each)
+        // and crosses the skip threshold in ONE poll.
+        let poll2 = poll(&[
+            ("vllm_time_to_first_token_seconds_count", 179.0),
+            ("vllm_prompt_tokens_total", 600.0 + 173.0 * 120.0),
+            ("vllm_generation_tokens_total", 60.0 + 173.0 * 30.0),
+        ]);
+        let out2 = tracker.observe(&poll2);
+        assert!(
+            out2.just_transitioned,
+            "the burst crosses the skip_requests threshold"
+        );
+        // The transition poll's adjusted counters are all zero — that is the
+        // warmup machinery working as designed.
+        assert_eq!(
+            out2.adjusted
+                .counters
+                .get("vllm_time_to_first_token_seconds_count"),
+            Some(&0.0)
+        );
+
+        let (prompt, gen, reqs) = counter_fields(&poll2);
+        assert_eq!(reqs, Some(179), "requests must stay raw (already was)");
+        assert_eq!(
+            prompt,
+            Some(600 + 173 * 120),
+            "prompt counter must be raw, not snapped to the adjusted 0"
+        );
+        assert_eq!(
+            gen,
+            Some(60 + 173 * 30),
+            "generation counter must be raw, not snapped to the adjusted 0"
+        );
+    }
+
+    /// The recorder-side view of the same scenario: diffing consecutive
+    /// `counter_fields` readings (the values the 1s recorder stores as
+    /// `delta_prompt`/`delta_gen`/`delta_reqs`) must record the full burst
+    /// delta on the transition poll, and the per-window sum must reconcile
+    /// with the counter movement.
+    #[test]
+    fn recorder_deltas_reconcile_across_the_warmup_transition() {
+        use crate::metrics::compute_delta;
+
+        let polls = [
+            poll(&[
+                ("vllm_time_to_first_token_seconds_count", 6.0),
+                ("vllm_prompt_tokens_total", 600.0),
+                ("vllm_generation_tokens_total", 60.0),
+            ]),
+            // Idle second — no movement.
+            poll(&[
+                ("vllm_time_to_first_token_seconds_count", 6.0),
+                ("vllm_prompt_tokens_total", 600.0),
+                ("vllm_generation_tokens_total", 60.0),
+            ]),
+            // The burst poll — also the warmup transition.
+            poll(&[
+                ("vllm_time_to_first_token_seconds_count", 179.0),
+                ("vllm_prompt_tokens_total", 600.0 + 173.0 * 120.0),
+                ("vllm_generation_tokens_total", 60.0 + 173.0 * 30.0),
+            ]),
+            // Steady trickle resumes.
+            poll(&[
+                ("vllm_time_to_first_token_seconds_count", 180.0),
+                ("vllm_prompt_tokens_total", 600.0 + 174.0 * 120.0),
+                ("vllm_generation_tokens_total", 60.0 + 174.0 * 30.0),
+            ]),
+        ];
+
+        let mut tracker = WarmupTracker::new(1);
+        let mut prev: Option<(u64, u64, u64)> = None;
+        let mut sum = (0i64, 0i64, 0i64);
+        for (i, p) in polls.iter().enumerate() {
+            tracker.observe(p);
+            let cur = counter_fields(p);
+            if let Some(prev) = prev {
+                let (dp, dg, dr) = (
+                    compute_delta(Some(prev.0 as i64), cur.0.map(|v| v as i64)),
+                    compute_delta(Some(prev.1 as i64), cur.1.map(|v| v as i64)),
+                    compute_delta(Some(prev.2 as i64), cur.2.map(|v| v as i64)),
+                );
+                sum.0 += dp.unwrap_or(0);
+                sum.1 += dg.unwrap_or(0);
+                sum.2 += dr.unwrap_or(0);
+                if i == 2 {
+                    assert_eq!(dr, Some(173), "burst delta recorded in full");
+                    assert_eq!(dp, Some(173 * 120), "prompt burst delta in full");
+                    assert_eq!(dg, Some(173 * 30), "generation burst delta in full");
+                }
+            }
+            prev = Some((cur.0.unwrap_or(0), cur.1.unwrap_or(0), cur.2.unwrap_or(0)));
+        }
+        assert_eq!(sum.2, 174, "requests: 6 → 180");
+        assert_eq!(sum.1, 174 * 30, "generation tokens: 60 → 60+174*30");
+        assert_eq!(sum.0, 174 * 120, "prompt tokens: 600 → 600+174*120");
+    }
+
+    /// A poll with no metrics in between (health-probe failure, engine
+    /// restarting) must not swallow the counter movement either: the delta
+    /// spanning the gap equals the full jump once readings resume.
+    #[test]
+    fn burst_during_a_none_gap_is_spanned_by_the_next_delta() {
+        use crate::metrics::compute_delta;
+
+        // Idle at 6, then a None-metrics poll (recorded, no counters), then
+        // the counter is read again at 179 — the burst landed during the
+        // gap.
+        let prev_reqs = Some(6i64);
+        let gap_delta = compute_delta(prev_reqs, None);
+        assert_eq!(gap_delta, None, "gap poll carries no delta");
+
+        // The prev baseline is retained across the gap (the recorder only
+        // reseeds on Some readings), so the next delta spans it in full.
+        let resumed_delta = compute_delta(prev_reqs, Some(179));
+        assert_eq!(resumed_delta, Some(173));
+    }
 
     /// HF enrichment misses for non-public model ids (401/403/404) are
     /// expected and must stay quiet; other non-success statuses (e.g. 5xx,

@@ -27,6 +27,31 @@ pub struct MetricsSnapshot {
     pub gpu_events: Vec<gpu::GpuEvent>,
 }
 
+/// Per-poll delta between the previous and current readings of one engine's
+/// cumulative counter, as stored in the history DB's `total_prompt_tokens` /
+/// `total_gen_tokens` / `total_requests` columns.
+///
+/// `None` means "no delta is known for this interval" and is stored as SQL
+/// NULL — never as a zero:
+///   * no baseline yet (first observation after attach): the current reading
+///     seeds the baseline;
+///   * the current poll carried no metrics (health-probe failure, engine
+///     restarting): the baseline is retained, so the next delta spans the
+///     gap in full;
+///   * the counter regressed (engine restart): the current reading re-seeds
+///     the baseline and the pre-reset movement belongs to the old process.
+///
+/// Because the baseline only advances on `Some` readings and deltas are
+/// plain differences, the recorded deltas telescope: over any window without
+/// a counter reset, SUM(delta rows) == counter(end) − counter(start). Never
+/// negative, never swallowed.
+pub(crate) fn compute_delta(prev: Option<i64>, cur: Option<i64>) -> Option<i64> {
+    match (prev, cur) {
+        (Some(prev), Some(cur)) if cur >= prev => Some(cur - prev),
+        _ => None,
+    }
+}
+
 /// Runs the metrics collection loop, broadcasting JSON snapshots to all subscribers.
 ///
 /// This function is intended to be spawned as a background tokio task. It maintains
@@ -239,18 +264,9 @@ pub async fn metrics_collector(
             let cur_prompt = m.and_then(|m| m.total_prompt_tokens.map(|v| v as i64));
             let cur_gen = m.and_then(|m| m.total_generation_tokens.map(|v| v as i64));
             let cur_reqs = m.and_then(|m| m.total_requests.map(|v| v as i64));
-            let delta_prompt = match (prev_prompt.get(&eng.endpoint), cur_prompt) {
-                (Some(&prev), Some(cur)) if cur >= prev => Some(cur - prev),
-                _ => None,
-            };
-            let delta_gen = match (prev_gen.get(&eng.endpoint), cur_gen) {
-                (Some(&prev), Some(cur)) if cur >= prev => Some(cur - prev),
-                _ => None,
-            };
-            let delta_reqs = match (prev_reqs.get(&eng.endpoint), cur_reqs) {
-                (Some(&prev), Some(cur)) if cur >= prev => Some(cur - prev),
-                _ => None,
-            };
+            let delta_prompt = compute_delta(prev_prompt.get(&eng.endpoint).copied(), cur_prompt);
+            let delta_gen = compute_delta(prev_gen.get(&eng.endpoint).copied(), cur_gen);
+            let delta_reqs = compute_delta(prev_reqs.get(&eng.endpoint).copied(), cur_reqs);
             if let Some(v) = cur_prompt {
                 prev_prompt.insert(eng.endpoint.clone(), v);
             }
@@ -260,7 +276,7 @@ pub async fn metrics_collector(
             if let Some(v) = cur_reqs {
                 prev_reqs.insert(eng.endpoint.clone(), v);
             }
-            history_db
+            if let Err(e) = history_db
                 .insert_1s(
                     &eng.endpoint,
                     ts,
@@ -287,7 +303,13 @@ pub async fn metrics_collector(
                     m.and_then(|m| m.spec_decode_acceptance_rate),
                 )
                 .await
-                .ok();
+            {
+                tracing::warn!(
+                    "Failed to insert 1s history sample for endpoint {}: {}",
+                    eng.endpoint,
+                    e
+                );
+            }
         }
     }
 }
@@ -476,6 +498,95 @@ pub struct NetworkMetrics {
 mod cluster_power_tests {
     use super::*;
     use crate::nodes::NodeSnapshot;
+
+    /// The recorder's delta contract, exercised through the same
+    /// `compute_delta` the 1s loop uses — mirroring the observed incident
+    /// (2026-11-30): a burst of ~173 requests landing around a warmup
+    /// transition must surface in the history delta rows, never be
+    /// swallowed, and the rows must reconcile with the counter over any
+    /// window without a counter reset.
+    mod history_deltas {
+        use super::super::compute_delta;
+
+        #[test]
+        fn burst_tick_records_the_full_jump() {
+            // 173 requests complete between two adjacent 1s polls.
+            assert_eq!(compute_delta(Some(6), Some(179)), Some(173));
+        }
+
+        #[test]
+        fn idle_tick_is_a_real_zero() {
+            assert_eq!(compute_delta(Some(179), Some(179)), Some(0));
+        }
+
+        #[test]
+        fn first_observation_seeds_the_baseline_without_a_delta() {
+            assert_eq!(compute_delta(None, Some(6)), None);
+        }
+
+        #[test]
+        fn none_gap_keeps_the_previous_baseline_so_the_next_delta_spans_it() {
+            // Poll with no metrics: no delta, baseline unchanged...
+            assert_eq!(compute_delta(Some(6), None), None);
+            // ...so the next delta carries the movement that happened
+            // during the gap in full.
+            assert_eq!(compute_delta(Some(6), Some(179)), Some(173));
+        }
+
+        #[test]
+        fn counter_reset_is_never_negative_and_reseeds() {
+            // Restart: counter drops 188 → 3. The reset poll's delta is NULL
+            // (never negative); the caller re-seeds the baseline to 3.
+            assert_eq!(compute_delta(Some(188), Some(3)), None);
+            // The movement after the reset counts from the new baseline.
+            assert_eq!(compute_delta(Some(3), Some(4)), Some(1));
+        }
+
+        /// SUM(delta rows) == counter(end) − counter(start) over a window
+        /// that contains a burst and a None gap but no counter reset
+        /// (readings are non-decreasing — a dip would be a reset and
+        /// re-seed the baseline, forfeiting the pre-dip movement).
+        #[test]
+        fn window_reconciliation_without_reset() {
+            let readings = [Some(6), Some(6), Some(7), None, Some(179), Some(180)];
+            let mut prev: Option<i64> = None;
+            let mut sum = 0i64;
+            for cur in readings {
+                // The recorder advances its baseline ONLY on Some readings —
+                // exactly what the loop in metrics_collector does.
+                if let Some(delta) = compute_delta(prev, cur) {
+                    sum += delta;
+                }
+                if cur.is_some() {
+                    prev = cur;
+                }
+            }
+            assert_eq!(sum, 180 - 6, "deltas telescope across the None gap");
+        }
+
+        /// On a counter reset the pre-reset movement must already have been
+        /// recorded, the reset poll contributes 0 (NULL), and the post-reset
+        /// movement counts from the new baseline: every window between
+        /// resets reconciles independently.
+        #[test]
+        fn window_reconciliation_across_a_reset() {
+            // 6 → 10 (recorded), reset to 0, then 0 → 5 (recorded).
+            let readings = [Some(6), Some(10), Some(0), Some(5)];
+            let mut prev: Option<i64> = None;
+            let mut sum = 0i64;
+            for cur in readings {
+                if let Some(delta) = compute_delta(prev, cur) {
+                    sum += delta;
+                }
+                if cur.is_some() {
+                    prev = cur;
+                }
+            }
+            // 4 from the first baseline + 5 after the reset. The reset poll
+            // itself contributes nothing and never goes negative.
+            assert_eq!(sum, 4 + 5);
+        }
+    }
 
     /// Minimal snapshot with only the fields `cluster_power_watts` reads.
     fn snapshot_with_power(power_watts: Option<f64>) -> MetricsSnapshot {
