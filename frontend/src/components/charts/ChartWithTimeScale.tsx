@@ -3,9 +3,10 @@ import { TimeSeriesChart, type ChartSeries } from './TimeSeriesChart'
 import { TimeScaleButton, type TimeScale } from './TimeScaleButton'
 import { useHistoryTimeseries } from '@/hooks/useHistoryTimeseries'
 
-interface DataPoint {
+export interface DataPoint {
   timestamp: number
-  value: number
+  /** `null` on gap markers inserted by `insertGapMarkers` (history mode). */
+  value: number | null
 }
 
 /**
@@ -117,7 +118,9 @@ export function mergeSeedIntoLive(
   if (!seed || seed.length === 0) return live
   const map = opts.valueMap
   const apply = (p: DataPoint): DataPoint =>
-    map ? { timestamp: p.timestamp, value: map(p.value) } : p
+    // Seed data comes from the history API and never carries null gap
+    // markers, so `?? 0` is type-plumbing only.
+    map ? { timestamp: p.timestamp, value: map(p.value ?? 0) } : p
 
   // No live data at all → the seed IS the chart (page refresh / WS down).
   if (live.length === 0) return seed.map(apply)
@@ -207,6 +210,53 @@ function collectNeededMetrics(configs: HistorySeriesConfig[]): string[] {
     }
   }
   return Array.from(metrics)
+}
+
+/** A hole wider than this multiple of the median sample interval is a gap. */
+const GAP_FACTOR = 3
+
+/**
+ * Insert `null`-valued marker points at every hole in a fetched history
+ * series so the chart breaks the line instead of bridging it.
+ *
+ * Backend history rows disappear entirely when nothing was recorded (engine
+ * removed, dashboard restarted, retention pruning) — a plain line chart
+ * happily draws straight segments across such holes, which reads as real
+ * data (a busy cluster appearing to "decay" to zero). A null marker at each
+ * side of a gap forces Recharts (`connectNulls={false}`) to break the line
+ * there.
+ *
+ * A hole is any spacing > `GAP_FACTOR` × the median sample interval: the
+ * median makes the rule cadence-agnostic (10s rows at 1h, ~10min buckets at
+ * 24h) and immune to a few outlier spacings. Pure — exported for tests.
+ */
+export function insertGapMarkers(points: DataPoint[]): DataPoint[] {
+  if (points.length < 2) return points
+
+  const intervals: number[] = []
+  for (let i = 1; i < points.length; i++) {
+    intervals.push(points[i].timestamp - points[i - 1].timestamp)
+  }
+  const sorted = [...intervals].sort((a, b) => a - b)
+  const mid = Math.floor(sorted.length / 2)
+  const median =
+    sorted.length % 2 === 1
+      ? sorted[mid]
+      : (sorted[mid - 1] + sorted[mid]) / 2
+  if (!(median > 0)) return points
+
+  const gapThreshold = GAP_FACTOR * median
+  const out: DataPoint[] = [points[0]]
+  for (let i = 1; i < points.length; i++) {
+    if (points[i].timestamp - points[i - 1].timestamp > gapThreshold) {
+      // Marker at each boundary: after the last real point before the hole,
+      // before the first real point after it.
+      out.push({ timestamp: points[i - 1].timestamp, value: null })
+      out.push({ timestamp: points[i].timestamp, value: null })
+    }
+    out.push(points[i])
+  }
+  return out
 }
 
 /** Resolve the seed points for one series config from the fetched seed map.
@@ -585,6 +635,15 @@ export function ChartWithTimeScale({
 
   const allEmpty = !chartSeries?.length && !chartData?.length
 
+  // Break the line across holes in the fetched history (engine unresponsive,
+  // dashboard restart, pruned samples). Live buffer data is gap-free and
+  // never passes through this.
+  if (chartSeries) {
+    chartSeries = chartSeries.map((s) => ({ ...s, data: insertGapMarkers(s.data) }))
+  } else if (chartData) {
+    chartData = insertGapMarkers(chartData)
+  }
+
   return (
     <div className={`relative ${className ?? ''}`}>
       {historyLoading && allEmpty ? (
@@ -608,7 +667,12 @@ export function ChartWithTimeScale({
           hideTooltipLabel={hideTooltipLabel}
           tooltipLabel={tooltipLabel}
           seriesLabel={seriesLabel}
-          maxPoints={scale === '1h' ? 360 : 240}
+          // 1h = 360 samples at 10s + room for the null gap markers
+          // insertGapMarkers adds at data holes (maxPoints is exceeded only
+          // then, which would halve the chart's resolution via stride-2
+          // downsampling). 24h downsamples regardless; padData preserves the
+          // markers through the stride.
+          maxPoints={scale === '1h' ? 400 : 240}
           pad={false}
           timeDomain={historyTimeDomain}
           // No events/requests in history mode — they're real-time only.

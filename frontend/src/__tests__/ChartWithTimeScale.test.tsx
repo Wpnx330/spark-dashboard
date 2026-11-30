@@ -2,15 +2,17 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { render, screen, fireEvent, waitFor } from '@testing-library/react'
 import {
   ChartWithTimeScale,
+  insertGapMarkers,
   mergeSeedIntoLive,
   applySeedResults,
+  type DataPoint,
 } from '@/components/charts/ChartWithTimeScale'
 
 // Capture the props handed to TimeSeriesChart while still rendering the real
 // component, so tests can assert on the exact data array ChartWithTimeScale
 // passes onward (point counts, trimming) without duplicating its logic.
 const chartCapture = vi.hoisted(() => ({
-  props: [] as Array<{ data?: Array<{ timestamp: number; value: number }> }>,
+  props: [] as Array<{ data?: Array<{ timestamp: number; value: number | null }> }>,
 }))
 
 vi.mock('@/components/charts/TimeSeriesChart', async (importOriginal) => {
@@ -298,7 +300,7 @@ describe('ChartWithTimeScale', () => {
           { sourceMetrics: ['prompt_tps'], compute: (src) => {
             const d = src['prompt_tps']
             if (!d || d.length === 0) return []
-            const avg = d.reduce((a, p) => a + p.value, 0) / d.length
+            const avg = d.reduce((a, p) => a + (p.value ?? 0), 0) / d.length
             return d.map((p) => ({ timestamp: p.timestamp, value: avg }))
           }},
           { sourceMetrics: ['prompt_tps', 'active_requests'], compute: (src) => {
@@ -306,7 +308,10 @@ describe('ChartWithTimeScale', () => {
             const reqs = src['active_requests']
             if (!tps || tps.length === 0) return []
             if (!reqs || reqs.length === 0) return tps.map((p) => ({ timestamp: p.timestamp, value: 0 }))
-            return tps.map((p, i) => ({ timestamp: p.timestamp, value: reqs[Math.min(i, reqs.length - 1)].value > 0 ? p.value / reqs[Math.min(i, reqs.length - 1)].value : 0 }))
+            return tps.map((p, i) => {
+              const rv = reqs[Math.min(i, reqs.length - 1)].value ?? 0
+              return { timestamp: p.timestamp, value: rv > 0 ? (p.value ?? 0) / rv : 0 }
+            })
           }},
         ]}
         unit="tok/s"
@@ -763,5 +768,136 @@ describe('ChartWithTimeScale buffer slice trim', () => {
     // 61 > 60 would flip padData to stride 2 (the 1m blink); the trim pins
     // the handed-onward array at exactly 60.
     expect(lastChartProps().data).toHaveLength(60)
+  })
+})
+
+// Regression for the "fake exponential decay" readout: backend history rows
+// can vanish outright (engine removed, dashboard restart, retention pruning),
+// and a plain line chart bridges the resulting hole with a straight segment
+// that reads as real data. insertGapMarkers must null-mark such holes so
+// TimeSeriesChart (connectNulls={false}) breaks the line there.
+describe('insertGapMarkers', () => {
+  const T0 = 1_700_000_000_000
+
+  const pt = (offsetMs: number, value: number | null): DataPoint => ({
+    timestamp: T0 + offsetMs,
+    value,
+  })
+
+  it('marks a hole > 3× the median interval with nulls at both boundaries', () => {
+    // Spec case: a 60s median cadence with a 9-minute hole. Intervals are
+    // [60s, 9min, 10s] → median 60s → threshold 180s → the 540s spacing is a
+    // gap; the 10s and 60s spacings are not.
+    const out = insertGapMarkers([
+      pt(0, 1.0),
+      pt(60_000, 1.0),
+      pt(600_000, 0.0),
+      pt(610_000, 0.0),
+    ])
+
+    expect(out).toEqual([
+      pt(0, 1.0),
+      pt(60_000, 1.0),
+      pt(60_000, null), // gap-start marker (after the last real point)
+      pt(600_000, null), // gap-end marker: the null at the +10min−ε boundary
+      pt(600_000, 0.0),
+      pt(610_000, 0.0),
+    ])
+
+    // The real +60s point must not be render-adjacent to the real +10min
+    // point: at least one null marker sits between them in render order, so
+    // the segment 60s→10min is not drawn as one continuous line.
+    const idxStart = out.findIndex((p) => p.timestamp === T0 + 60_000 && p.value === 1.0)
+    const idxEnd = out.findIndex((p) => p.timestamp === T0 + 600_000 && p.value === 0.0)
+    expect(idxStart).toBeGreaterThan(-1)
+    expect(idxEnd).toBeGreaterThan(-1)
+    expect(out.slice(idxStart + 1, idxEnd).some((p) => p.value === null)).toBe(true)
+  })
+
+  it('leaves a uniformly spaced series untouched', () => {
+    const series = [pt(0, 1), pt(10_000, 2), pt(20_000, 3), pt(30_000, 4)]
+    expect(insertGapMarkers(series)).toEqual(series)
+  })
+
+  it('tolerates a few outlier spacings via the median (no false gaps)', () => {
+    // One 30s spacing inside an otherwise 10s cadence: the median stays 10s,
+    // and only STRICTLY greater than 3× median spacings are gaps — a single
+    // jittered sample must not split the line.
+    const series: DataPoint[] = []
+    for (let i = 0; i < 10; i++) series.push(pt(i * 10_000, 1))
+    series.push(pt(120_000, 2)) // 30s spacing = 3× median 10s
+    series.push(pt(140_000, 3)) // 10s spacing
+    expect(insertGapMarkers(series)).toEqual(series)
+  })
+
+  it('handles empty and single-point series', () => {
+    expect(insertGapMarkers([])).toEqual([])
+    expect(insertGapMarkers([pt(0, 1)])).toEqual([pt(0, 1)])
+  })
+
+  it('degenerate zero median does not mark everything as a gap', () => {
+    // Duplicate timestamps → median interval 0 → guard must bail out.
+    const series = [pt(0, 1), pt(0, 2), pt(1000, 3)]
+    expect(insertGapMarkers(series)).toEqual(series)
+  })
+})
+
+describe('ChartWithTimeScale history gap markers', () => {
+  const T0 = 1_700_000_000_000
+
+  beforeEach(() => {
+    chartCapture.props.length = 0
+  })
+
+  it('hands null gap markers to the chart in 1h mode', async () => {
+    // 60s median cadence with a 9-minute hole — markers must reach the
+    // TimeSeriesChart data (where connectNulls={false} breaks the line).
+    fetchHandler = async () => ({
+      points: [
+        { timestamp_ms: T0, value: 6 },
+        { timestamp_ms: T0 + 60_000, value: 6 },
+        { timestamp_ms: T0 + 600_000, value: 0 },
+        { timestamp_ms: T0 + 610_000, value: 0 },
+      ],
+    })
+    render(
+      <ChartWithTimeScale
+        bufferData={[]}
+        engineEndpoint="http://localhost:8000"
+        historyMetrics={['active_requests']}
+      />,
+    )
+    fireEvent.click(screen.getByRole('button')) // 5m → 1h
+
+    await waitFor(() => {
+      const data = chartCapture.props.at(-1)?.data ?? []
+      expect(data.filter((p) => p.value === null)).toHaveLength(2)
+    })
+    const data = chartCapture.props.at(-1)?.data ?? []
+    // The live buffer branch (1m/5m) is untouched: markers exist only in
+    // history mode, so the real points still outnumber the markers 2:1 here.
+    expect(data.filter((p) => p.value !== null)).toHaveLength(4)
+  })
+
+  it('never inserts markers in buffer mode (1m/5m unchanged)', async () => {
+    // Pin the buffer window ([now − 60s, now]) around the live samples.
+    vi.spyOn(Date, 'now').mockReturnValue(T0)
+    fetchHandler = async () => ({ points: [] })
+    const live = [
+      { timestamp: T0 - 20_000, value: 1 },
+      { timestamp: T0 - 10_000, value: 2 },
+      { timestamp: T0, value: 3 },
+    ]
+    render(
+      <ChartWithTimeScale
+        bufferData={live}
+        engineEndpoint="http://localhost:8000"
+        historyMetrics={['active_requests']}
+        unit=""
+      />,
+    )
+    const data = chartCapture.props.at(-1)?.data ?? []
+    expect(data).toHaveLength(3)
+    expect(data.every((p) => p.value !== null)).toBe(true)
   })
 })

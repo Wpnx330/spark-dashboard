@@ -71,7 +71,7 @@ function deriveAvg(metric: string): DerivedSeries {
     compute: (sources) => {
       const data = sources[metric]
       if (!data || data.length === 0) return []
-      const sum = data.reduce((acc, p) => acc + p.value, 0)
+      const sum = data.reduce((acc, p) => acc + (p.value ?? 0), 0)
       const avg = sum / data.length
       return data.map((p) => ({ timestamp: p.timestamp, value: avg }))
     },
@@ -99,7 +99,8 @@ function derivePerReq(tpsMetric: string): DerivedSeries {
           )
           reqVal = nearest.value
         }
-        return { timestamp: p.timestamp, value: reqVal > 0 ? p.value / reqVal : 0 }
+        const matched = reqVal ?? 0
+        return { timestamp: p.timestamp, value: matched > 0 ? (p.value ?? 0) / matched : 0 }
       })
     },
   }

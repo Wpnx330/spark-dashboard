@@ -17,7 +17,13 @@ import { NVIDIA_THEME } from '@/lib/theme'
 
 export interface DataPoint {
   timestamp: number
-  value: number
+  /**
+   * `null` only on gap-marker points inserted by `insertGapMarkers`
+   * (ChartWithTimeScale, history mode) — real samples always carry a number.
+   * Rendered with `connectNulls={false}`, a marker breaks the line so data
+   * holes show as gaps instead of being bridged.
+   */
+  value: number | null
 }
 
 export interface ChartSeries {
@@ -147,6 +153,17 @@ export function padData(data: DataPoint[], maxPoints = CHART_POINTS, pad = true)
     if (sampled[sampled.length - 1] !== data[data.length - 1]) {
       sampled.push(data[data.length - 1])
     }
+    // Stride sampling can skip gap-marker nulls; a dropped marker would put
+    // the samples on both sides of a hole adjacent again and re-bridge the
+    // very gap the marker exists to break. Re-add every skipped null —
+    // buffer-mode data never contains nulls, so live charts are unaffected.
+    if (data.some((p) => p.value === null)) {
+      const picked = new Set(sampled)
+      for (const p of data) {
+        if (p.value === null && !picked.has(p)) sampled.push(p)
+      }
+      sampled.sort((a, b) => a.timestamp - b.timestamp)
+    }
     return sampled
   }
 
@@ -173,16 +190,19 @@ export function padData(data: DataPoint[], maxPoints = CHART_POINTS, pad = true)
  * Merge multiple series into a single array keyed by timestamp.
  * Each entry has `timestamp` plus one field per series index: `s0`, `s1`, ...
  */
+/** One merged chart row: a timestamp plus one value per series (`s0`, `s1`, …). */
+type MergedRow = { timestamp: number } & Record<string, number | null>
+
 export function mergeSeries(
   seriesList: ChartSeries[],
   maxPoints = CHART_POINTS,
   pad = true,
-): Array<Record<string, number>> {
+): MergedRow[] {
   // Pad each series individually
   const paddedAll = seriesList.map((s) => padData(s.data, maxPoints, pad))
 
   // Build a map of timestamp → merged row
-  const map = new Map<number, Record<string, number>>()
+  const map = new Map<number, MergedRow>()
   for (let si = 0; si < paddedAll.length; si++) {
     for (const pt of paddedAll[si]) {
       let row = map.get(pt.timestamp)
@@ -190,7 +210,11 @@ export function mergeSeries(
         row = { timestamp: pt.timestamp }
         map.set(pt.timestamp, row)
       }
-      row[`s${si}`] = pt.value
+      // Real values win over gap markers at the same timestamp (markers are
+      // inserted at a real point's timestamp and must never blank it out).
+      if (pt.value !== null || row[`s${si}`] === undefined) {
+        row[`s${si}`] = pt.value
+      }
     }
   }
 
@@ -219,7 +243,7 @@ export const TimeSeriesChart = React.memo(function TimeSeriesChart({
   const isMulti = series && series.length > 0
 
   // Build chart config and data depending on mode
-  let chartData: Array<Record<string, number>>
+  let chartData: MergedRow[]
   let chartConfig: Record<string, { label: string; color: string }>
   let lineKeys: Array<{ key: string; color: string; axis: 'left' | 'right' }>
 
@@ -360,7 +384,10 @@ export const TimeSeriesChart = React.memo(function TimeSeriesChart({
               strokeWidth={1.5}
               dot={false}
               isAnimationActive={false}
-              connectNulls
+              // Break the line at null gap markers (history-mode data holes)
+              // instead of bridging them. Buffer-mode data has no nulls, so
+              // live charts are unaffected.
+              connectNulls={false}
             />
           ))}
         </LineChart>

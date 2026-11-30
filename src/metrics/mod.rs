@@ -193,90 +193,101 @@ pub async fn metrics_collector(
 
         // Log to history database (if enabled)
         let ts = timestamp_ms as i64;
-        for eng in &engines_for_history {
-            if let Some(m) = &eng.metrics {
-                // Compute per-second deltas from cumulative counters
-                let cur_prompt = m.total_prompt_tokens.map(|v| v as i64);
-                let cur_gen = m.total_generation_tokens.map(|v| v as i64);
-                let cur_reqs = m.total_requests.map(|v| v as i64);
-                let delta_prompt = match (prev_prompt.get(&eng.endpoint), cur_prompt) {
-                    (Some(&prev), Some(cur)) if cur >= prev => Some(cur - prev),
-                    _ => None,
-                };
-                let delta_gen = match (prev_gen.get(&eng.endpoint), cur_gen) {
-                    (Some(&prev), Some(cur)) if cur >= prev => Some(cur - prev),
-                    _ => None,
-                };
-                let delta_reqs = match (prev_reqs.get(&eng.endpoint), cur_reqs) {
-                    (Some(&prev), Some(cur)) if cur >= prev => Some(cur - prev),
-                    _ => None,
-                };
-                if let Some(v) = cur_prompt {
-                    prev_prompt.insert(eng.endpoint.clone(), v);
-                }
-                if let Some(v) = cur_gen {
-                    prev_gen.insert(eng.endpoint.clone(), v);
-                }
-                if let Some(v) = cur_reqs {
-                    prev_reqs.insert(eng.endpoint.clone(), v);
-                }
-                // Sum power across ALL local GPUs (TP1=1x, TP2=2x, TP4=4x, etc.)
-                // Falls back to the primary GPU when the full list is empty.
-                let local_power_watts: Option<f64> = if snapshot.gpus.is_empty() {
-                    snapshot.gpu.power_watts
-                } else {
-                    Some(
-                        snapshot
-                            .gpus
-                            .iter()
-                            .filter_map(|g| g.power_watts)
-                            .sum::<f64>(),
-                    )
-                    .filter(|v: &f64| *v > 0.0)
-                    .or(snapshot.gpu.power_watts)
-                };
 
-                // Add power from every online remote node so the recorded
-                // value reflects the *actual* total cluster draw rather than
-                // just the local node. Falls back to local-only when no node
-                // snapshots are available (single-node deployments). This
-                // host's own agent is excluded by hostname so its GPUs are
-                // not counted twice (once here via NVML, once via the poll
-                // list) — see `cluster_power_watts`.
-                let power_watts = cluster_power_watts(
-                    local_power_watts,
-                    &node_snapshots.read().await,
-                    local_hostname.as_deref(),
-                );
-                history_db
-                    .insert_1s(
-                        &eng.endpoint,
-                        ts,
-                        delta_prompt,
-                        delta_gen,
-                        delta_reqs,
-                        m.prompt_tokens_per_sec,
-                        m.tokens_per_sec,
-                        m.ttft_ms,
-                        m.inter_token_latency_ms,
-                        m.e2e_latency_ms,
-                        power_watts,
-                        snapshot.gpu.utilization_percent.map(|v| v as f64),
-                        snapshot.gpu.temperature_celsius.map(|v| v as f64),
-                        m.active_requests.map(|v| v as i64),
-                        m.queued_requests.map(|v| v as i64),
-                        m.kv_cache_percent,
-                        m.prefix_cache_hit_rate,
-                        Some(snapshot.cpu.aggregate_percent as f64),
-                        None, // mem_used_pct - not directly available
-                        m.preemptions_total.map(|v| v as i64),
-                        m.queue_time_ms,
-                        m.tpot_ms,
-                        m.spec_decode_acceptance_rate,
-                    )
-                    .await
-                    .ok();
+        // Sum power across ALL local GPUs (TP1=1x, TP2=2x, TP4=4x, etc.)
+        // Falls back to the primary GPU when the full list is empty.
+        let local_power_watts: Option<f64> = if snapshot.gpus.is_empty() {
+            snapshot.gpu.power_watts
+        } else {
+            Some(
+                snapshot
+                    .gpus
+                    .iter()
+                    .filter_map(|g| g.power_watts)
+                    .sum::<f64>(),
+            )
+            .filter(|v: &f64| *v > 0.0)
+            .or(snapshot.gpu.power_watts)
+        };
+
+        // Add power from every online remote node so the recorded
+        // value reflects the *actual* total cluster draw rather than
+        // just the local node. Falls back to local-only when no node
+        // snapshots are available (single-node deployments). This
+        // host's own agent is excluded by hostname so its GPUs are
+        // not counted twice (once here via NVML, once via the poll
+        // list) — see `cluster_power_watts`.
+        let power_watts = cluster_power_watts(
+            local_power_watts,
+            &node_snapshots.read().await,
+            local_hostname.as_deref(),
+        );
+
+        for eng in &engines_for_history {
+            // A row is recorded for EVERY engine snapshot, including engines
+            // whose health probe is failing (metrics None). Skipping those
+            // rows punches a silent hole into the history that reads as
+            // "cluster idle"; a NULL-payload row documents "engine present,
+            // unresponsive" and keeps the sample cadence continuous.
+            //
+            // Engine-metric columns stay None — never zero — while the
+            // metrics are unavailable: the query aggregation (AVG/MAX)
+            // skips NULLs, so synthesized zeros cannot corrupt rate
+            // averages. Node-level readings (power, GPU, CPU) are measured
+            // locally and stay real regardless of engine health.
+            let m = eng.metrics.as_ref();
+            let cur_prompt = m.and_then(|m| m.total_prompt_tokens.map(|v| v as i64));
+            let cur_gen = m.and_then(|m| m.total_generation_tokens.map(|v| v as i64));
+            let cur_reqs = m.and_then(|m| m.total_requests.map(|v| v as i64));
+            let delta_prompt = match (prev_prompt.get(&eng.endpoint), cur_prompt) {
+                (Some(&prev), Some(cur)) if cur >= prev => Some(cur - prev),
+                _ => None,
+            };
+            let delta_gen = match (prev_gen.get(&eng.endpoint), cur_gen) {
+                (Some(&prev), Some(cur)) if cur >= prev => Some(cur - prev),
+                _ => None,
+            };
+            let delta_reqs = match (prev_reqs.get(&eng.endpoint), cur_reqs) {
+                (Some(&prev), Some(cur)) if cur >= prev => Some(cur - prev),
+                _ => None,
+            };
+            if let Some(v) = cur_prompt {
+                prev_prompt.insert(eng.endpoint.clone(), v);
             }
+            if let Some(v) = cur_gen {
+                prev_gen.insert(eng.endpoint.clone(), v);
+            }
+            if let Some(v) = cur_reqs {
+                prev_reqs.insert(eng.endpoint.clone(), v);
+            }
+            history_db
+                .insert_1s(
+                    &eng.endpoint,
+                    ts,
+                    delta_prompt,
+                    delta_gen,
+                    delta_reqs,
+                    m.and_then(|m| m.prompt_tokens_per_sec),
+                    m.and_then(|m| m.tokens_per_sec),
+                    m.and_then(|m| m.ttft_ms),
+                    m.and_then(|m| m.inter_token_latency_ms),
+                    m.and_then(|m| m.e2e_latency_ms),
+                    power_watts,
+                    snapshot.gpu.utilization_percent.map(|v| v as f64),
+                    snapshot.gpu.temperature_celsius.map(|v| v as f64),
+                    m.and_then(|m| m.active_requests.map(|v| v as i64)),
+                    m.and_then(|m| m.queued_requests.map(|v| v as i64)),
+                    m.and_then(|m| m.kv_cache_percent),
+                    m.and_then(|m| m.prefix_cache_hit_rate),
+                    Some(snapshot.cpu.aggregate_percent as f64),
+                    None, // mem_used_pct - not directly available
+                    m.and_then(|m| m.preemptions_total.map(|v| v as i64)),
+                    m.and_then(|m| m.queue_time_ms),
+                    m.and_then(|m| m.tpot_ms),
+                    m.and_then(|m| m.spec_decode_acceptance_rate),
+                )
+                .await
+                .ok();
         }
     }
 }

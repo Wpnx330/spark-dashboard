@@ -249,6 +249,12 @@ pub trait EngineAdapter: Send + Sync {
 /// pick up an out-of-band model swap while dropping ~99.8% of the traffic.
 const MODEL_REFRESH_INTERVAL: Duration = Duration::from_secs(600);
 
+/// Grace period after which an engine is retired from the map: either the
+/// detector scan stopped reporting it (process/container gone), or — for
+/// engines the scan cannot see, like manual overrides for remote endpoints —
+/// the health probe has been failing for this long.
+const RETIREMENT_GRACE: Duration = Duration::from_secs(30);
+
 /// Retry cooldown when nothing resolved yet (e.g. auth-gated `/v1/models` with
 /// no key and no command-line hint). Prevents a 1-second hot loop while still
 /// recovering a still-starting engine reasonably quickly.
@@ -275,6 +281,12 @@ pub struct EngineState {
     /// Docker container id captured at detection time (Linux Docker scan only).
     /// Forwarded into each `EngineSnapshot` for the log viewer to consume.
     pub container_id: Option<String>,
+    /// Last time the detector's process/Docker scan reported this engine as a
+    /// candidate. Refreshed every detection tick — including when the API
+    /// health probe fails (saturated engine: process alive, probe slow).
+    /// `None` for manual overrides the scanner cannot see (remote endpoints).
+    /// Drives detector-driven retirement in [`EngineState::should_remove`].
+    pub last_scanned: Option<Instant>,
 }
 
 impl EngineState {
@@ -291,6 +303,7 @@ impl EngineState {
             model_attempted_at: None,
             pids: Vec::new(),
             container_id: None,
+            last_scanned: None,
         }
     }
 
@@ -351,13 +364,103 @@ impl EngineState {
         }
     }
 
-    /// Returns true when the engine has been in Stopped state for longer than
-    /// 30 seconds, meaning it should be removed from the active engine list.
+    /// Returns true when the engine should be retired and removed from the
+    /// active engine map.
+    ///
+    /// Retirement is detector-driven: an engine is dropped only once the
+    /// process/Docker scan stops reporting it (process/container actually
+    /// gone) for the grace period. Health-probe failures alone NEVER retire
+    /// an engine — a saturated vLLM answers `/health` slowly while still
+    /// serving traffic, and dropping it used to silence the metrics recorder
+    /// and punch holes into the history charts.
+    ///
+    /// Engines the scanner has never seen (manual overrides with remote
+    /// endpoints, where there is no process visibility) fall back to the
+    /// health-probe grace period.
     pub fn should_remove(&self) -> bool {
-        if let Some(stopped) = self.stopped_at {
-            self.status == EngineStatus::Stopped && stopped.elapsed() > Duration::from_secs(30)
+        match self.last_scanned {
+            Some(seen) => seen.elapsed() > RETIREMENT_GRACE,
+            None => {
+                self.status == EngineStatus::Stopped
+                    && self
+                        .stopped_at
+                        .is_some_and(|stopped| stopped.elapsed() > RETIREMENT_GRACE)
+            }
+        }
+    }
+
+    /// Probe health, refresh the model cache when due, and build this poll
+    /// tick's snapshot.
+    ///
+    /// A failed probe never blanks the engine out of the snapshot: it stays
+    /// present with `status: Error(...)` and `metrics: None` so the recorder
+    /// keeps writing rows ("engine present, unresponsive") and the frontend
+    /// shows the engine as unhealthy rather than gone.
+    ///
+    /// Health transitions are logged once per edge, not per probe: the first
+    /// failure after a success warns, the first success after a failure
+    /// recovers. A saturated engine can sit in the failing state for a long
+    /// time and per-second logging would flood the journal.
+    pub async fn poll_snapshot(&mut self) -> EngineSnapshot {
+        let health = self.adapter.health_check().await;
+        let success = matches!(health, EngineStatus::Running | EngineStatus::Loading);
+
+        let was_failing = self.consecutive_failures > 0;
+        if !success && !was_failing {
+            tracing::warn!(
+                endpoint = %self.adapter.endpoint(),
+                status = ?health,
+                "engine health probe failing -- engine kept mapped, metrics unavailable"
+            );
+        }
+
+        self.record_probe_result(success);
+
+        if success && was_failing {
+            tracing::info!(
+                endpoint = %self.adapter.endpoint(),
+                "engine health probe recovered"
+            );
+        }
+
+        // Use the probe's own status for the snapshot: Running/Loading on
+        // success, Error(reason) on failure — never the internal Stopped
+        // sentinel, which would falsely claim the engine exited.
+        let status = health;
+
+        // Model identity is static for a running engine, so only re-resolve
+        // /v1/models on first success, after a restart, or on the 10-minute
+        // safety net. During a transient blip keep the last-known model
+        // visible.
+        let model = if success {
+            if self.should_fetch_model() {
+                let fetched = self.adapter.get_model_info().await;
+                self.cache_model(fetched);
+            }
+            self.cached_model.clone()
         } else {
-            false
+            self.cached_model.clone()
+        };
+
+        // No metrics while the probe fails. The engine may still be serving
+        // traffic, so absent data must never be recorded as zeros.
+        let metrics = if success {
+            self.adapter.get_metrics().await
+        } else {
+            None
+        };
+
+        EngineSnapshot {
+            engine_type: self.adapter.engine_type(),
+            endpoint: self.adapter.endpoint().to_string(),
+            status,
+            model,
+            metrics,
+            recent_requests: Vec::new(),
+            deployment_mode: self.deployment_mode.clone(),
+            gpu_indexes: Vec::new(),
+            pids: self.pids.clone(),
+            container_id: self.container_id.clone(),
         }
     }
 }
@@ -472,7 +575,9 @@ pub fn create_adapter(
 /// 3. Resolves model info from `/v1/models` only on first success, then reuses
 ///    the cached value — re-resolving on engine restart or every 10 minutes
 ///    as a safety net (model identity is static for a running engine)
-/// 4. Maintains grace period state (3 failures -> Stopped, 30s -> removed)
+/// 4. Retires engines only when the detector scan stops reporting them
+///    (process/container gone) for the grace period — health-probe failures
+///    alone never remove an engine
 /// 5. Writes current snapshots into the shared `Arc<RwLock<Vec<EngineSnapshot>>>`
 pub async fn engine_collector_loop(
     shared_snapshots: Arc<RwLock<Vec<EngineSnapshot>>>,
@@ -517,7 +622,7 @@ pub async fn engine_collector_loop(
                 let detected = detector::detect_engines(&sys, &client).await;
 
                 // Add newly detected engines
-                for d in &detected {
+                for d in &detected.verified {
                     let key = (d.engine_type.clone(), d.endpoint.clone());
                     let state = engine_map.entry(key).or_insert_with(|| {
                         let adapter = create_adapter(
@@ -551,16 +656,26 @@ pub async fn engine_collector_loop(
                     }
                 }
 
-                // Engines absent from this pass (stopped, restarting, probe
-                // blip) keep emitting snapshots through the grace period, but
-                // their PIDs are stale — the OS may recycle one onto an
-                // unrelated GPU process, turning the badge into a confident
-                // wrong guess. Clear them: empty = unknown = no badge.
-                let detected_keys: std::collections::HashSet<_> = detected
-                    .iter()
-                    .map(|d| (d.engine_type.clone(), d.endpoint.clone()))
-                    .collect();
-                clear_stale_pids(&mut engine_map, &detected_keys);
+                // Stamp every engine the SCAN still sees, including engines
+                // whose API probe failed because they are saturated: the
+                // process is alive, only the probe was slow. This is what
+                // keeps a health-failing engine mapped — retirement happens
+                // only when the scan itself stops finding the engine.
+                let scanned_at = Instant::now();
+                for key in &detected.scanned {
+                    if let Some(state) = engine_map.get_mut(key) {
+                        state.last_scanned = Some(scanned_at);
+                    }
+                }
+
+                // Engines absent from this scan (process/container gone) keep
+                // emitting snapshots through the grace period, but their PIDs
+                // are stale — the OS may recycle one onto an unrelated GPU
+                // process, turning the badge into a confident wrong guess.
+                // Clear them: empty = unknown = no badge. Engines that are
+                // still scanned but failing their API probe keep their
+                // (last-known) PIDs — the process is demonstrably alive.
+                clear_stale_pids(&mut engine_map, &detected.scanned);
             }
 
             _ = poll_interval.tick() => {
@@ -572,50 +687,13 @@ pub async fn engine_collector_loop(
 
                 for key in &keys {
                     if let Some(state) = engine_map.get_mut(key) {
-                        let health = state.adapter.health_check().await;
-                        let success = matches!(health, EngineStatus::Running | EngineStatus::Loading);
-                        state.record_probe_result(success);
-
-                        // Use the health-check returned status for the snapshot
-                        // (may be more specific, e.g. Loading vs Running)
-                        let status = if success { health } else { state.status.clone() };
-
-                        // Model identity is static for a running engine, so
-                        // only re-resolve /v1/models on first success, after a
-                        // restart, or on the 10-minute safety net. During a
-                        // transient blip keep the last-known model visible.
-                        let model = if success {
-                            if state.should_fetch_model() {
-                                let fetched = state.adapter.get_model_info().await;
-                                state.cache_model(fetched);
-                            }
-                            state.cached_model.clone()
-                        } else {
-                            state.cached_model.clone()
-                        };
-
-                        let metrics = if success {
-                            state.adapter.get_metrics().await
-                        } else {
-                            None
-                        };
-
-                        snapshots.push(EngineSnapshot {
-                            engine_type: state.adapter.engine_type(),
-                            endpoint: state.adapter.endpoint().to_string(),
-                            status,
-                            model,
-                            metrics,
-                            recent_requests: Vec::new(),
-                            deployment_mode: state.deployment_mode.clone(),
-                            gpu_indexes: Vec::new(),
-                            pids: state.pids.clone(),
-                            container_id: state.container_id.clone(),
-                        });
+                        snapshots.push(state.poll_snapshot().await);
                     }
                 }
 
-                // Remove engines that have exceeded the 30-second grace period
+                // Retire engines the detector stopped reporting (process or
+                // container gone). Health failures alone keep the engine
+                // mapped — see `EngineState::should_remove`.
                 engine_map.retain(|_key, state| !state.should_remove());
 
                 // Write updated snapshots to shared state
@@ -781,6 +859,132 @@ mod tests {
 
         assert_eq!(map[&seen_key].pids, vec![100], "detected engine keeps PIDs");
         assert!(map[&stale_key].pids.is_empty(), "undetected engine cleared");
+    }
+
+    /// Adapter with runtime-toggleable health so tests can walk an engine
+    /// through healthy → failing → recovered.
+    struct ToggleAdapter {
+        healthy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait]
+    impl EngineAdapter for ToggleAdapter {
+        fn engine_type(&self) -> EngineType {
+            EngineType::Vllm
+        }
+        fn endpoint(&self) -> &str {
+            "http://toggle:8000"
+        }
+        async fn health_check(&self) -> EngineStatus {
+            if self.healthy.load(std::sync::atomic::Ordering::Relaxed) {
+                EngineStatus::Running
+            } else {
+                EngineStatus::Error("timed out".into())
+            }
+        }
+        async fn get_model_info(&self) -> Option<ModelInfo> {
+            None
+        }
+        async fn get_metrics(&self) -> Option<EngineMetrics> {
+            if self.healthy.load(std::sync::atomic::Ordering::Relaxed) {
+                Some(EngineMetrics {
+                    active_requests: Some(6),
+                    ..Default::default()
+                })
+            } else {
+                None
+            }
+        }
+    }
+
+    fn toggle_state(healthy: bool) -> (EngineState, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(healthy));
+        let state = EngineState::new(
+            Box::new(ToggleAdapter {
+                healthy: flag.clone(),
+            }),
+            DeploymentMode::Native,
+        );
+        (state, flag)
+    }
+
+    /// Regression for the recorder-silence bug: a health-failing engine stays
+    /// mapped (and thus keeps being recorded) while the detector scan still
+    /// reports it, even well past the old health-failure grace period. Its
+    /// snapshots carry `Error` status and `None` metrics — never zeros.
+    #[tokio::test]
+    async fn failing_health_keeps_engine_mapped_with_none_metrics() {
+        let (mut s, _flag) = toggle_state(false);
+        // The detector scan sees the (alive, saturated) engine.
+        s.last_scanned = Some(Instant::now());
+
+        let snap = s.poll_snapshot().await;
+        assert!(
+            matches!(snap.status, EngineStatus::Error(_)),
+            "failing probe must surface as Error, not Stopped"
+        );
+        assert!(snap.metrics.is_none());
+
+        // Keep failing past 3 probes (internal Stopped sentinel) and past the
+        // 30s grace: as long as the scan reports the engine, it stays mapped.
+        for _ in 0..5 {
+            s.poll_snapshot().await;
+        }
+        s.stopped_at = Some(ago(Duration::from_secs(31)));
+        assert_eq!(s.status, EngineStatus::Stopped);
+        assert!(
+            !s.should_remove(),
+            "health failures alone must not retire the engine"
+        );
+    }
+
+    #[tokio::test]
+    async fn recovered_health_resumes_real_metrics() {
+        let (mut s, flag) = toggle_state(false);
+        s.last_scanned = Some(Instant::now());
+
+        let down = s.poll_snapshot().await;
+        assert!(down.metrics.is_none(), "no metrics while the probe fails");
+
+        // Recovery: recording resumes with real metrics and the failure
+        // counter resets so the next failure is a fresh transition edge.
+        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        let up = s.poll_snapshot().await;
+        assert_eq!(up.status, EngineStatus::Running);
+        assert_eq!(up.metrics.as_ref().and_then(|m| m.active_requests), Some(6));
+        assert_eq!(s.consecutive_failures, 0);
+    }
+
+    #[test]
+    fn engine_retired_once_detector_stops_reporting_it() {
+        let mut s = state();
+        s.last_scanned = Some(ago(Duration::from_secs(5)));
+        assert!(!s.should_remove(), "inside the scan grace period");
+
+        s.last_scanned = Some(ago(Duration::from_secs(31)));
+        assert!(
+            s.should_remove(),
+            "engine whose process/container is gone must be retired after the grace period"
+        );
+    }
+
+    #[test]
+    fn manual_override_retired_by_health_grace() {
+        // A manual override the scanner never sees (remote endpoint) falls
+        // back to the health-probe grace period.
+        let mut s = state();
+        assert!(s.last_scanned.is_none());
+        assert!(!s.should_remove(), "healthy override is never retired");
+
+        s.record_probe_result(false);
+        s.record_probe_result(false);
+        s.record_probe_result(false);
+        assert!(
+            !s.should_remove(),
+            "within the health grace period the override stays mapped"
+        );
+        s.stopped_at = Some(ago(Duration::from_secs(31)));
+        assert!(s.should_remove());
     }
 
     #[test]

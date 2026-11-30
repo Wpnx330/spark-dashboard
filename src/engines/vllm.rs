@@ -15,6 +15,14 @@ use tokio::sync::Mutex;
 /// allocation; excluding one request consistently removes the outlier.
 const DEFAULT_WARMUP_SKIP_REQUESTS: u64 = 1;
 
+/// Per-request timeout for engine API calls (`/health`, `/metrics`,
+/// `/v1/models`). A busy-but-healthy vLLM (heavy decode load, MTP
+/// speculation) can take several seconds to answer `/health`; sizing this
+/// above that latency keeps a saturated engine from being classified as
+/// gone, which used to silence the metrics recorder and punch holes into
+/// the history charts.
+const ENGINE_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Read the warmup-skip threshold from the environment. Falls back silently
 /// to the default on parse failure or when the variable is unset.
 fn warmup_skip_from_env() -> u64 {
@@ -342,7 +350,7 @@ impl EngineAdapter for VllmAdapter {
             .auth(
                 self.client
                     .get(format!("{}/health", self.endpoint))
-                    .timeout(Duration::from_secs(2)),
+                    .timeout(ENGINE_REQUEST_TIMEOUT),
             )
             .send()
             .await
@@ -363,7 +371,7 @@ impl EngineAdapter for VllmAdapter {
                 .auth(
                     self.client
                         .get(format!("{}/v1/models", self.endpoint))
-                        .timeout(Duration::from_secs(2)),
+                        .timeout(ENGINE_REQUEST_TIMEOUT),
                 )
                 .send()
                 .await
@@ -407,7 +415,7 @@ impl EngineAdapter for VllmAdapter {
             .auth(
                 self.client
                     .get(format!("{}/metrics", self.endpoint))
-                    .timeout(Duration::from_secs(2)),
+                    .timeout(ENGINE_REQUEST_TIMEOUT),
             )
             .send()
             .await

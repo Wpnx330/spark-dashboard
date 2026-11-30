@@ -34,19 +34,38 @@ const ENGINE_BINARIES: &[(&str, EngineType, &str)] =
 // Public detection entry point
 // ---------------------------------------------------------------------------
 
+/// The outcome of one detection pass.
+///
+/// `verified` — engines whose API health probe succeeded (ready to serve).
+/// These drive engine addition and PID refresh.
+///
+/// `scanned` — every (engine_type, endpoint) candidate the process/Docker
+/// scan layers found BEFORE the API health probe filtered them. An engine
+/// that is alive but saturated still owns a process, so it stays scanned
+/// while its probe fails; the collector uses this to keep the engine mapped
+/// (and recorded) instead of retiring it, retiring only when the scan itself
+/// stops finding the process/container.
+pub struct DetectionPass {
+    pub verified: Vec<DetectedEngine>,
+    pub scanned: HashSet<(EngineType, String)>,
+}
+
 /// Run three-layer detection: process scan, Docker query, API health probe.
 ///
-/// Returns only engines whose API health probe succeeded (ready to serve).
-pub async fn detect_engines(
-    sys: &sysinfo::System,
-    client: &reqwest::Client,
-) -> Vec<DetectedEngine> {
+/// Returns the probe-verified engines plus every scan candidate (see
+/// [`DetectionPass`]).
+pub async fn detect_engines(sys: &sysinfo::System, client: &reqwest::Client) -> DetectionPass {
     // Layer 1: process scan
     let mut candidates = detect_by_process(sys);
 
     // Layer 2: Docker scan (Linux-only)
     let docker_candidates = detect_docker_engines().await;
     merge_docker_candidates(&mut candidates, docker_candidates);
+
+    let scanned: HashSet<(EngineType, String)> = candidates
+        .iter()
+        .map(|c| (c.engine_type.clone(), c.endpoint.clone()))
+        .collect();
 
     // Layer 3: API health probe -- verify each candidate is actually reachable
     let mut verified = Vec::new();
@@ -56,7 +75,7 @@ pub async fn detect_engines(
         }
     }
 
-    verified
+    DetectionPass { verified, scanned }
 }
 
 /// Merge Docker results into the process-scan candidates. Key by
